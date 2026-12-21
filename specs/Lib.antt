@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use Bool, true
+
+-- Termination contract placeholder for rattle-toml line parser.
+abbrev pub toml_line_bounded : Bool
+toml_line_bounded = true

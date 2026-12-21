@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-toml`: TOML v1.0 (`[table]`, `[[array_of_tables]]`, inline tables, arrays, hex/int/float/bool/strings)
+//! and `.env` configuration parser for Rattle.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::string::String;
+use std::vec::Vec;
+
+pub type TomlTable = BTreeMap<String, TomlValue>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TomlValue {
+    String(String),
+    Integer(i64),
+    Float(f64),
+    Bool(bool),
+    Array(Vec<TomlValue>),
+    Table(TomlTable),
+}
+
+impl TomlValue {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            TomlValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            TomlValue::Integer(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            TomlValue::Integer(v) if *v >= 0 => Some(*v as u64),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            TomlValue::Float(v) => Some(*v),
+            TomlValue::Integer(v) => Some(*v as f64),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            TomlValue::Bool(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[TomlValue]> {
+        match self {
+            TomlValue::Array(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_table(&self) -> Option<&TomlTable> {
+        match self {
+            TomlValue::Table(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TomlError {
+    pub line: usize,
+    pub message: String,
+}
+
+enum TargetPath {
+    Root,
+    Table(Vec<String>),
+    ArrayElement(Vec<String>),
+}
+
+pub fn parse_toml(input: &str) -> Result<TomlTable, TomlError> {
+    let mut root = TomlTable::new();
+    let mut current = TargetPath::Root;
+    let lines: Vec<&str> = input.lines().collect();
+    let mut line_idx = 0;
+
+    while line_idx < lines.len() {
+        let stripped = strip_comment(lines[line_idx]).trim();
+        line_idx += 1;
+        if stripped.is_empty() {
+            continue;
+        }
+
+        // [[array_of_tables]]
+        if let Some(rest) = stripped.strip_prefix("[[") {
+            let header = rest.strip_suffix("]]").ok_or_else(|| TomlError {
+                line: line_idx,
+                message: String::from("unclosed [[array_of_tables]] header"),
+            })?;
+            let path = parse_dotted_key(header, line_idx)?;
+            append_table_array_element(&mut root, &path, line_idx)?;
+            current = TargetPath::ArrayElement(path);
+            continue;
+        }
+
+        // [table]
+        if let Some(rest) = stripped.strip_prefix('[') {
+            let header = rest.strip_suffix(']').ok_or_else(|| TomlError {
+                line: line_idx,
+                message: String::from("unclosed [table] header"),
+            })?;
+            let path = parse_dotted_key(header, line_idx)?;
+            ensure_table_path(&mut root, &path, line_idx)?;
+            current = TargetPath::Table(path);
+            continue;
+        }
+
+        // key = value (possibly spanning multiple lines if `[` or `{` is unclosed)
+        let mut combined = String::from(stripped);
+        while !brackets_balanced(&combined) && line_idx < lines.len() {
+            let next_clean = strip_comment(lines[line_idx]).trim();
+            line_idx += 1;
+            combined.push(' ');
+            combined.push_str(next_clean);
+        }
+
+        let eq_pos = find_unquoted_eq(&combined).ok_or_else(|| TomlError {
+            line: line_idx,
+            message: String::from("expected `key = value`"),
+        })?;
+        let key_path = parse_dotted_key(combined[..eq_pos].trim(), line_idx)?;
+        let val_str = combined[eq_pos + 1..].trim();
+        let val = parse_value(val_str, line_idx)?;
+
+        let target_table = resolve_target_mut(&mut root, &current, line_idx)?;
+        insert_dotted(target_table, &key_path, val, line_idx)?;
+    }
+
+    Ok(root)
+}
+
+/// Parses `.env` (`KEY=VALUE` / `export KEY="VALUE"`) lines into a `BTreeMap<String, String>`.
+pub fn parse_dotenv(input: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for raw_line in input.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        let Some((k, v)) = body.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let val_trim = v.trim();
+        let val = if (val_trim.starts_with('"') && val_trim.ends_with('"') && val_trim.len() >= 2)
+            || (val_trim.starts_with('\'') && val_trim.ends_with('\'') && val_trim.len() >= 2)
+        {
+            String::from(&val_trim[1..val_trim.len() - 1])
+        } else {
+            let no_comment = strip_comment(val_trim).trim();
+            String::from(no_comment)
+        };
+        map.insert(String::from(key), val);
+    }
+    map
+}
+
+fn strip_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && in_double {
+            i += 2;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'#' && !in_double && !in_single {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn brackets_balanced(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && in_double {
+            i += 2;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if !in_double && !in_single {
+            if b == b'[' || b == b'{' {
+                depth += 1;
+            } else if b == b']' || b == b'}' {
+                depth -= 1;
+            }
+        }
+        i += 1;
+    }
+    depth <= 0 && !in_double && !in_single
+}
+
+fn find_unquoted_eq(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && in_double {
+            i += 2;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'=' && !in_double && !in_single {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_dotted_key(raw: &str, line: usize) -> Result<Vec<String>, TomlError> {
+    let mut parts = Vec::new();
+    for seg in raw.split('.') {
+        let t = seg.trim();
+        if t.is_empty() {
+            return Err(TomlError {
+                line,
+                message: String::from("empty key segment"),
+            });
+        }
+        if (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')) {
+            parts.push(String::from(&t[1..t.len() - 1]));
+        } else {
+            parts.push(String::from(t));
+        }
+    }
+    Ok(parts)
+}
+
+fn ensure_table_path(root: &mut TomlTable, path: &[String], line: usize) -> Result<(), TomlError> {
+    let mut cur = root;
+    for seg in path {
+        let entry = cur
+            .entry(seg.clone())
+            .or_insert_with(|| TomlValue::Table(TomlTable::new()));
+        cur = match entry {
+            TomlValue::Table(t) => t,
+            TomlValue::Array(arr) => match arr.last_mut() {
+                Some(TomlValue::Table(t)) => t,
+                _ => {
+                    return Err(TomlError {
+                        line,
+                        message: format!("key `{}` is not a table", seg),
+                    });
+                }
+            },
+            _ => {
+                return Err(TomlError {
+                    line,
+                    message: format!("key `{}` conflicts with scalar", seg),
+                });
+            }
+        };
+    }
+    Ok(())
+}
+
+fn append_table_array_element(
+    root: &mut TomlTable,
+    path: &[String],
+    line: usize,
+) -> Result<(), TomlError> {
+    let (last, parents) = path.split_last().ok_or_else(|| TomlError {
+        line,
+        message: String::from("empty array-of-tables path"),
+    })?;
+    let mut cur = root;
+    for seg in parents {
+        let entry = cur
+            .entry(seg.clone())
+            .or_insert_with(|| TomlValue::Table(TomlTable::new()));
+        cur = match entry {
+            TomlValue::Table(t) => t,
+            TomlValue::Array(arr) => match arr.last_mut() {
+                Some(TomlValue::Table(t)) => t,
+                _ => {
+                    return Err(TomlError {
+                        line,
+                        message: String::from("invalid parent array"),
+                    });
+                }
+            },
+            _ => {
+                return Err(TomlError {
+                    line,
+                    message: String::from("parent not a table"),
+                });
+            }
+        };
+    }
+    let arr_val = cur
+        .entry(last.clone())
+        .or_insert_with(|| TomlValue::Array(Vec::new()));
+    match arr_val {
+        TomlValue::Array(a) => {
+            a.push(TomlValue::Table(TomlTable::new()));
+            Ok(())
+        }
+        _ => Err(TomlError {
+            line,
+            message: format!("`{}` already defined as non-array", last),
+        }),
+    }
+}
+
+fn resolve_target_mut<'a>(
+    root: &'a mut TomlTable,
+    target: &TargetPath,
+    line: usize,
+) -> Result<&'a mut TomlTable, TomlError> {
+    match target {
+        TargetPath::Root => Ok(root),
+        TargetPath::Table(path) | TargetPath::ArrayElement(path) => {
+            let mut cur = root;
+            for seg in path {
+                cur = match cur.get_mut(seg) {
+                    Some(TomlValue::Table(t)) => t,
+                    Some(TomlValue::Array(arr)) => match arr.last_mut() {
+                        Some(TomlValue::Table(t)) => t,
+                        _ => {
+                            return Err(TomlError {
+                                line,
+                                message: String::from("missing array table element"),
+                            });
+                        }
+                    },
+                    _ => {
+                        return Err(TomlError {
+                            line,
+                            message: String::from("missing target table"),
+                        });
+                    }
+                };
+            }
+            Ok(cur)
+        }
+    }
+}
+
+fn insert_dotted(
+    table: &mut TomlTable,
+    path: &[String],
+    val: TomlValue,
+    line: usize,
+) -> Result<(), TomlError> {
+    let (last, parents) = path.split_last().ok_or_else(|| TomlError {
+        line,
+        message: String::from("empty key"),
+    })?;
+    let mut cur = table;
+    for p in parents {
+        let entry = cur
+            .entry(p.clone())
+            .or_insert_with(|| TomlValue::Table(TomlTable::new()));
+        cur = match entry {
+            TomlValue::Table(t) => t,
+            _ => {
+                return Err(TomlError {
+                    line,
+                    message: format!("`{}` is not a table", p),
+                });
+            }
+        };
+    }
+    cur.insert(last.clone(), val);
+    Ok(())
+}
+
+fn parse_value(raw: &str, line: usize) -> Result<TomlValue, TomlError> {
+    let s = raw.trim();
+    if s == "true" {
+        return Ok(TomlValue::Bool(true));
+    }
+    if s == "false" {
+        return Ok(TomlValue::Bool(false));
+    }
+    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        return Ok(TomlValue::String(unescape_basic_str(&s[1..s.len() - 1])));
+    }
+    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        return Ok(TomlValue::String(String::from(&s[1..s.len() - 1])));
+    }
+    if s.starts_with('[') && s.ends_with(']') {
+        let inner = s[1..s.len() - 1].trim();
+        if inner.is_empty() {
+            return Ok(TomlValue::Array(Vec::new()));
+        }
+        let items = split_top_level_commas(inner);
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            let t = it.trim();
+            if !t.is_empty() {
+                out.push(parse_value(t, line)?);
+            }
+        }
+        return Ok(TomlValue::Array(out));
+    }
+    if s.starts_with('{') && s.ends_with('}') {
+        let inner = s[1..s.len() - 1].trim();
+        let mut tbl = TomlTable::new();
+        if !inner.is_empty() {
+            for entry in split_top_level_commas(inner) {
+                let e = entry.trim();
+                if e.is_empty() {
+                    continue;
+                }
+                let eq = find_unquoted_eq(e).ok_or_else(|| TomlError {
+                    line,
+                    message: String::from("invalid inline table entry"),
+                })?;
+                let kp = parse_dotted_key(e[..eq].trim(), line)?;
+                let v = parse_value(e[eq + 1..].trim(), line)?;
+                insert_dotted(&mut tbl, &kp, v, line)?;
+            }
+        }
+        return Ok(TomlValue::Table(tbl));
+    }
+
+    let clean_num: String = s.chars().filter(|&c| c != '_').collect();
+    if let Some(hex) = clean_num.strip_prefix("0x").or_else(|| clean_num.strip_prefix("0X")) {
+        let v = i64::from_str_radix(hex, 16).map_err(|_| TomlError {
+            line,
+            message: format!("invalid hex integer `{}`", s),
+        })?;
+        return Ok(TomlValue::Integer(v));
+    }
+    if !clean_num.contains('.') && !clean_num.contains('e') && !clean_num.contains('E') {
+        if let Ok(v) = clean_num.parse::<i64>() {
+            return Ok(TomlValue::Integer(v));
+        }
+    }
+    if let Ok(f) = clean_num.parse::<f64>() {
+        return Ok(TomlValue::Float(f));
+    }
+
+    Err(TomlError {
+        line,
+        message: format!("unrecognized TOML value `{}`", s),
+    })
+}
+
+fn unescape_basic_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && in_double {
+            i += 2;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if !in_double && !in_single {
+            if b == b'[' || b == b'{' {
+                depth += 1;
+            } else if b == b']' || b == b'}' {
+                depth -= 1;
+            } else if b == b',' && depth == 0 {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    out.push(&s[start..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_dotenv, parse_toml};
+
+    #[test]
+    fn toml_tables_array_of_tables_inline_and_dotenv() {
+        let cfg = r#"
+            # Exchange Server Configuration
+            bind = "0.0.0.0:8080"
+            call_timeout_ms = 30_000
+
+            [postgres]
+            url = "postgresql://rattle:pw@127.0.0.1:5432/exchange"
+            enabled = true
+
+            [[markets]]
+            id = 1
+            symbol = "DEEPSEEK_R1_USDT"
+            model = "deepseek-r1"
+            weights = { input_bps = 10_000, output_bps = 20_000 }
+
+            [[markets]]
+            id = 2
+            symbol = "CLAUDE_SONNET_4_USDT"
+            model = "claude-sonnet-4"
+            weights = { input_bps = 10_000, output_bps = 30_000 }
+        "#;
+
+        let doc = parse_toml(cfg).unwrap();
+        assert_eq!(doc.get("bind").unwrap().as_str(), Some("0.0.0.0:8080"));
+        assert_eq!(doc.get("call_timeout_ms").unwrap().as_u64(), Some(30_000));
+        assert_eq!(
+            doc.get("postgres")
+                .unwrap()
+                .as_table()
+                .unwrap()
+                .get("enabled")
+                .unwrap()
+                .as_bool(),
+            Some(true)
+        );
+
+        let markets = doc.get("markets").unwrap().as_array().unwrap();
+        assert_eq!(markets.len(), 2);
+        assert_eq!(
+            markets[1]
+                .as_table()
+                .unwrap()
+                .get("weights")
+                .unwrap()
+                .as_table()
+                .unwrap()
+                .get("output_bps")
+                .unwrap()
+                .as_u64(),
+            Some(30_000)
+        );
+
+        let env = parse_dotenv("export EXCHANGE_PORT=\"9090\"\nWAL_PATH=./data/exchange.wal # path");
+        assert_eq!(env.get("EXCHANGE_PORT").map(|s| s.as_str()), Some("9090"));
+        assert_eq!(env.get("WAL_PATH").map(|s| s.as_str()), Some("./data/exchange.wal"));
+    }
+}
